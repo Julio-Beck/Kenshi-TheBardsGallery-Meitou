@@ -1,0 +1,16 @@
+# .NET build artifacts
+bin/
+obj/
+*.user
+*.suo
+.vs/
+.idea/
+TestResults/
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Optional user-supplied copyrighted songs (keep local only)
+mod/TheBardsGallery/songs/custom/*.mid
+mod/TheBardsGallery/songs/custom/*.wav

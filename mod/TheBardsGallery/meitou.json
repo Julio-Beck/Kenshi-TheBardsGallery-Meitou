@@ -1,0 +1,11 @@
+{
+  "id": "the_bards_gallery",
+  "version": "0.1.0",
+  "apiVersion": 11,
+  "gameVersion": ">=0.59.2",
+  "assemblies": [
+    "TheBardsGallery.Core.dll",
+    "TheBardsGallery.dll"
+  ],
+  "entry": "TheBardsGallery.TheBardsGalleryMod"
+}

@@ -1,0 +1,9 @@
+# Instrument Audio Samples
+
+Coloque aqui amostras **16-bit PCM `.wav`** (máx. 20 s por arquivo, compatíveis com `ModContext.PostSound` do MeitouClient), organizadas por instrumento:
+
+- `cornet/C4.wav`, `cornet/D4.wav`, ... (ou `cornet/fanfare.wav`)
+- `drum/hit_low.wav`, `drum/hit_high.wav`
+- `flute/C4.wav`, ...
+- `lute/C3.wav`, ...
+- `shamisen/C3.wav`, ...

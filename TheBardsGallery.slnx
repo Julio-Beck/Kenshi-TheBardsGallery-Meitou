@@ -1,0 +1,9 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/TheBardsGallery.Core/TheBardsGallery.Core.csproj" />
+    <Project Path="src/TheBardsGallery/TheBardsGallery.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/TheBardsGallery.Tests/TheBardsGallery.Tests.csproj" />
+  </Folder>
+</Solution>
