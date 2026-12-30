@@ -38,7 +38,7 @@ public static class PerformanceScheduler
 
     /// <summary>
     /// Collects notes whose start time falls inside (windowStartMs, windowEndMs],
-    /// handling loop wrap-around cleanly.
+    /// handling loop wrap-around cleanly — including stalls spanning an entire song cycle.
     /// </summary>
     public static List<NoteEvent> CollectDueNotes(
         IReadOnlyList<NoteEvent> notes,
@@ -56,9 +56,16 @@ public static class PerformanceScheduler
             return due;
         }
 
+        // A stall longer than or equal to a full song duration triggers the entire cycle once (no chord burst duplication).
+        if (windowEndMs - windowStartMs >= songDurationMs)
+        {
+            CollectInRange(notes, -0.0001, songDurationMs, due);
+            return due;
+        }
+
         double startMod = windowStartMs % songDurationMs;
         double endMod = windowEndMs % songDurationMs;
-        if (endMod >= startMod && (windowEndMs - windowStartMs) < songDurationMs)
+        if (endMod >= startMod)
         {
             CollectInRange(notes, startMod, endMod, due);
         }

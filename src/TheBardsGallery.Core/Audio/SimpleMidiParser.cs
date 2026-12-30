@@ -27,7 +27,12 @@ public static class SimpleMidiParser
         int ticksPerQuarter = Math.Max(1, (int)division);
 
         int offset = 8 + headerLen;
-        var tempoChanges = new List<(long Tick, double UsPerQuarter)> { (0, DefaultMicrosecondsPerQuarterNote) };
+        // Track sequence index so OrderBy preserves insertion order and real tick-0 tempo overrides default 120 BPM.
+        var tempoChanges = new List<(long Tick, int Seq, double UsPerQuarter)>
+        {
+            (0, 0, DefaultMicrosecondsPerQuarterNote)
+        };
+        int tempoSeq = 1;
         var rawNoteOns = new List<(long Tick, int Pitch, int Velocity, int Channel)>();
         var rawNoteOffs = new List<(long Tick, int Pitch, int Channel)>();
 
@@ -39,8 +44,10 @@ public static class SimpleMidiParser
 
             int trackLen = ReadInt32BE(data, offset + 4);
             offset += 8;
-            int trackEnd = Math.Min(offset + trackLen, data.Length);
+            if (trackLen < 0 || (long)offset + trackLen > data.Length)
+                throw new InvalidDataException($"Invalid MTrk length {trackLen} at offset {offset - 8}.");
 
+            int trackEnd = offset + trackLen;
             long absTick = 0;
             byte runningStatus = 0;
 
@@ -66,12 +73,12 @@ public static class SimpleMidiParser
                     if (offset >= trackEnd) break;
                     byte metaType = data[offset++];
                     int metaLen = (int)ReadVarLen(data, ref offset, trackEnd);
-                    if (offset + metaLen > trackEnd) break;
+                    if (metaLen < 0 || offset + metaLen > trackEnd) break;
 
                     if (metaType == 0x51 && metaLen == 3)
                     {
                         double usPerQuarter = (data[offset] << 16) | (data[offset + 1] << 8) | data[offset + 2];
-                        if (usPerQuarter > 0) tempoChanges.Add((absTick, usPerQuarter));
+                        if (usPerQuarter > 0) tempoChanges.Add((absTick, tempoSeq++, usPerQuarter));
                     }
 
                     offset += metaLen;
@@ -79,6 +86,7 @@ public static class SimpleMidiParser
                 else if (status is 0xF0 or 0xF7)
                 {
                     int sysExLen = (int)ReadVarLen(data, ref offset, trackEnd);
+                    if (sysExLen < 0) throw new InvalidDataException("Invalid SysEx length.");
                     offset = Math.Min(offset + sysExLen, trackEnd);
                 }
                 else
@@ -111,8 +119,23 @@ public static class SimpleMidiParser
             offset = trackEnd;
         }
 
-        tempoChanges.Sort((a, b) => a.Tick.CompareTo(b.Tick));
-        var tickToMs = BuildTickToMsConverter(tempoChanges, ticksPerQuarter);
+        // Stable sort by (Tick, Seq), then keep only the latest tempo change at each tick.
+        tempoChanges.Sort((a, b) =>
+        {
+            int cmp = a.Tick.CompareTo(b.Tick);
+            return cmp != 0 ? cmp : a.Seq.CompareTo(b.Seq);
+        });
+
+        var collapsedTempos = new List<(long Tick, double UsPerQuarter)>(tempoChanges.Count);
+        foreach (var (tick, _, us) in tempoChanges)
+        {
+            if (collapsedTempos.Count > 0 && collapsedTempos[^1].Tick == tick)
+                collapsedTempos[^1] = (tick, us);
+            else
+                collapsedTempos.Add((tick, us));
+        }
+
+        var tickToMs = BuildTickToMsConverter(collapsedTempos, ticksPerQuarter);
 
         // Pair note-ons with matching note-offs
         var offQueues = new Dictionary<(int Channel, int Pitch), Queue<long>>();
@@ -188,12 +211,14 @@ public static class SimpleMidiParser
     private static long ReadVarLen(ReadOnlySpan<byte> data, ref int offset, int limit)
     {
         long value = 0;
-        for (int i = 0; i < 4 && offset < limit; i++)
+        for (int i = 0; i < 4; i++)
         {
+            if (offset >= limit) throw new InvalidDataException("Unexpected end of MIDI track while reading VLQ.");
             byte b = data[offset++];
             value = (value << 7) | (uint)(b & 0x7F);
-            if ((b & 0x80) == 0) break;
+            if ((b & 0x80) == 0) return value;
         }
-        return value;
+
+        throw new InvalidDataException("MIDI variable-length quantity exceeded 4 bytes.");
     }
 }

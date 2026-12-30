@@ -61,9 +61,10 @@ public sealed record PerformanceState(
     float PosX,
     float PosY,
     float PosZ,
-    int LastPlayerListeners,
-    int LastNpcListeners,
-    long LastAwardTick);
+    int PerformerLevel = 1,
+    int LastPlayerListeners = 0,
+    int LastNpcListeners = 0,
+    long LastAwardTick = 0);
 
 public sealed record BuffGrant(
     string TargetCharacterId,

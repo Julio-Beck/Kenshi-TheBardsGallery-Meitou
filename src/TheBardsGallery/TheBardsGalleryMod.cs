@@ -1,7 +1,9 @@
+using Meitou.Data.Gameplay.Bodies;
 using Meitou.Modding;
 using Meitou.Simulation;
 using Meitou.Simulation.Bodies;
 using TheBardsGallery.Core.Catalog;
+using TheBardsGallery.Core.Models;
 
 namespace TheBardsGallery;
 
@@ -13,6 +15,7 @@ namespace TheBardsGallery;
 public sealed class TheBardsGalleryMod : IMod
 {
     public const string ModId = BardCatalog.ModId;
+    public const string Version = "0.1.0";
 
     public void Initialize(ModContext context)
     {
@@ -33,7 +36,7 @@ public sealed class TheBardsGalleryMod : IMod
         };
         context.AddSkill(bardSkill);
 
-        // 2. Register buff StatusEffects for each instrument (compatible with Meitou status-effect rules)
+        // 2. Register buff StatusEffects with real gameplay Terms for each instrument
         var buffEffects = new Dictionary<string, StatusEffect>(StringComparer.Ordinal);
         foreach (var inst in BardCatalog.DefaultInstruments)
         {
@@ -43,15 +46,18 @@ public sealed class TheBardsGalleryMod : IMod
                 Tone = StatusEffectTone.Good,
                 Stacking = StatusEffectStacking.Refresh,
                 MaxStacks = 4,
-                Tags = ["derived", "music"]
+                Tags = ["derived", "music"],
+                Terms = BuildBuffTerms(inst.Kind)
             };
             context.AddStatusEffect(effect);
             buffEffects[inst.BuffEffectId] = effect;
         }
 
-        // 3. Register networked MP commands (client -> server) and snapshot extra (server -> clients)
-        context.RegisterCommand("start", new StartPerformanceCommandCodec());
-        context.RegisterCommand("stop", new StopPerformanceCommandCodec());
+        // 3. Register networked MP commands (client -> server) with seat/faction authorization predicate
+        context.RegisterCommand("start", new StartPerformanceCommandCodec(),
+            (world, cmd) => BardsGallerySystem.CanSeatControlCharacter(world, cmd, cmd.PerformerId));
+        context.RegisterCommand("stop", new StopPerformanceCommandCodec(),
+            (world, cmd) => BardsGallerySystem.CanSeatControlCharacter(world, cmd, cmd.PerformerId));
         context.RegisterSnapshotExtra("active", new ActivePerformancesExtraCodec());
 
         // 4. Scan custom user MIDI files (e.g. songs/custom/*.mid)
@@ -74,6 +80,32 @@ public sealed class TheBardsGalleryMod : IMod
         var ui = new BardsGalleryPanelUi(context, audio);
         ui.Register();
 
-        context.Log($"[{ModId}] Initialized v0.2.0 (instruments={BardCatalog.DefaultInstruments.Count}, builtInSongs={BardCatalog.DefaultSongs.Count}, customSongs={audio.CustomSongs.Count})");
+        context.Log($"[{ModId}] Initialized v{Version} (instruments={BardCatalog.DefaultInstruments.Count}, builtInSongs={BardCatalog.DefaultSongs.Count}, customSongs={audio.CustomSongs.Count})");
     }
+
+    private static IReadOnlyList<StatusEffectTerm> BuildBuffTerms(InstrumentKind kind) => kind switch
+    {
+        InstrumentKind.Cornet =>
+        [
+            new StatusEffectTerm(ModifierTarget.Of(StatsEnumerated.Strength), ModifierOp.Add, 2f),
+            new StatusEffectTerm(ModifierTarget.Of(StatsEnumerated.Toughness), ModifierOp.Add, 1f)
+        ],
+        InstrumentKind.Drum =>
+        [
+            new StatusEffectTerm(ModifierTarget.Of(StatsEnumerated.Athletics), ModifierOp.Add, 3f)
+        ],
+        InstrumentKind.Flute =>
+        [
+            new StatusEffectTerm(ModifierTarget.Of(StatsEnumerated.Perception), ModifierOp.Add, 2f)
+        ],
+        InstrumentKind.Lute =>
+        [
+            new StatusEffectTerm(ModifierTarget.Of(StatsEnumerated.Labouring), ModifierOp.Add, 3f)
+        ],
+        InstrumentKind.Shamisen =>
+        [
+            new StatusEffectTerm(ModifierTarget.Of(StatsEnumerated.Dexterity), ModifierOp.Add, 3f)
+        ],
+        _ => []
+    };
 }

@@ -1,23 +1,32 @@
 using System.Numerics;
 using Meitou.Modding;
+using Meitou.Simulation;
 using TheBardsGallery.Core.Audio;
 using TheBardsGallery.Core.Catalog;
 using TheBardsGallery.Core.Models;
 using TheBardsGallery.Core.Progression;
+using TheBardsGallery.Core.Simulation;
 
 namespace TheBardsGallery;
 
 /// <summary>
-/// Client-side frame audio director: reads active performances from WorldSnapshot,
-/// loads custom MIDI songs from songs/custom/, schedules notes deterministically by StartTick,
-/// and posts 3D positional loose .wav samples through MeitouClient's native PostSound API.
+/// Client-side frame audio director:
+/// - Tracks playback cursor by (PerformerId, SongId, StartTick) to avoid song-switch chord bursts
+/// - Uses deterministic FNV-1a hash + replicated PerformerLevel for detune
+/// - Caches available .wav sample paths once (zero File.Exists calls per note on frame thread)
+/// - Collision-proof custom MIDI IDs via short FNV-1a suffix
+/// - Tracks SoundHandles and fades them out when a performance stops
 /// </summary>
 public sealed class BardsGalleryAudioDirector
 {
+    private readonly record struct PlaybackCursor(string PerformerId, string SongId, long StartTick, double LastElapsedMs);
+
     private readonly ModContext _context;
     private readonly BardsGallerySettings _settings;
     private readonly Dictionary<string, IReadOnlyList<NoteEvent>> _midiCache = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<string, double> _lastElapsedMsByPerformer = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, string?> _samplePathCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, PlaybackCursor> _cursors = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, List<SoundHandle>> _activeHandles = new(StringComparer.Ordinal);
     private readonly List<SongDefinition> _customSongs = [];
 
     public IReadOnlyList<SongDefinition> CustomSongs => _customSongs;
@@ -31,6 +40,8 @@ public sealed class BardsGalleryAudioDirector
     public void ScanCustomSongs()
     {
         _customSongs.Clear();
+        _samplePathCache.Clear();
+
         string customDir = Path.Combine(_context.Folder, "songs", "custom");
         if (!Directory.Exists(customDir)) return;
 
@@ -40,7 +51,8 @@ public sealed class BardsGalleryAudioDirector
             try
             {
                 string fileName = Path.GetFileNameWithoutExtension(file);
-                string id = "custom_" + SanitizeId(fileName);
+                string relPath = Path.Combine("songs", "custom", Path.GetFileName(file)).Replace('\\', '/');
+                string id = BuildCollisionProofId(fileName, relPath);
                 byte[] bytes = File.ReadAllBytes(file);
                 var notes = SimpleMidiParser.Parse(bytes);
                 double durationSec = notes.Count == 0
@@ -56,7 +68,7 @@ public sealed class BardsGalleryAudioDirector
                     DifficultyMultiplier: 1.0,
                     IsLoopable: true,
                     SupportedInstrumentIds: [],
-                    RelativeMidiPath: Path.Combine("songs", "custom", Path.GetFileName(file)),
+                    RelativeMidiPath: relPath,
                     IsUserCustom: true));
             }
             catch (Exception ex)
@@ -70,18 +82,19 @@ public sealed class BardsGalleryAudioDirector
     {
         if (extra is null || extra.Performances.Count == 0)
         {
-            _lastElapsedMsByPerformer.Clear();
+            StopAllHandles(fadeSeconds: 0.25f);
+            _cursors.Clear();
             return;
         }
 
         float volume = Math.Clamp(_settings.MasterVolume, 0f, 4f);
-        if (volume <= 0.001f) return;
-
         var activeIds = new HashSet<string>(StringComparer.Ordinal);
 
         foreach (var perf in extra.Performances)
         {
             activeIds.Add(perf.PerformerId);
+
+            if (volume <= 0.001f) continue;
 
             var inst = BardCatalog.FindInstrument(perf.InstrumentId);
             var song = FindSong(perf.SongId);
@@ -95,24 +108,29 @@ public sealed class BardsGalleryAudioDirector
                 durationMs,
                 perf.IsLooping);
 
-            if (!_lastElapsedMsByPerformer.TryGetValue(perf.PerformerId, out double prevMs))
+            // Reset cursor cleanly on first sight, song switch, or restart (prevents chord bursts!)
+            if (!_cursors.TryGetValue(perf.PerformerId, out var prev) ||
+                !string.Equals(prev.SongId, perf.SongId, StringComparison.Ordinal) ||
+                prev.StartTick != perf.StartTick)
             {
-                // First time seeing this performance (including late-join): start from current position without burst
-                _lastElapsedMsByPerformer[perf.PerformerId] = currentMs;
+                StopHandlesFor(perf.PerformerId, fadeSeconds: 0.15f);
+                _cursors[perf.PerformerId] = new PlaybackCursor(perf.PerformerId, perf.SongId, perf.StartTick, currentMs);
                 continue;
             }
 
-            if (Math.Abs(currentMs - prevMs) < 0.5) continue;
+            if (Math.Abs(currentMs - prev.LastElapsedMs) < 0.5) continue;
 
             var notes = GetOrLoadNotes(song);
             if (notes is null || notes.Count == 0)
             {
-                _lastElapsedMsByPerformer[perf.PerformerId] = currentMs;
+                _cursors[perf.PerformerId] = prev with { LastElapsedMs = currentMs };
                 continue;
             }
 
-            double windowEnd = currentMs < prevMs && perf.IsLooping ? prevMs + (durationMs - prevMs) + currentMs : currentMs;
-            var due = PerformanceScheduler.CollectDueNotes(notes, prevMs, windowEnd, durationMs, perf.IsLooping);
+            double windowEnd = currentMs < prev.LastElapsedMs && perf.IsLooping
+                ? prev.LastElapsedMs + (durationMs - prev.LastElapsedMs) + currentMs
+                : currentMs;
+            var due = PerformanceScheduler.CollectDueNotes(notes, prev.LastElapsedMs, windowEnd, durationMs, perf.IsLooping);
             var pos = new Vector3(perf.PosX, perf.PosY, perf.PosZ);
 
             foreach (var note in due)
@@ -120,28 +138,57 @@ public sealed class BardsGalleryAudioDirector
                 int pitch = note.MidiPitch;
                 if (_settings.EnableDetuneAtLowLevel)
                 {
-                    uint seed = unchecked((uint)(extra.ServerTick * 2654435761u) ^ (uint)pitch ^ (uint)perf.PerformerId.GetHashCode());
-                    pitch = PerformanceScheduler.ApplyDetune(pitch, BardProgressionRules.DetuneChance(1, inst.RequiredLevel), seed);
+                    ulong performerHash = BardSimulationEngine.Fnv1a64(perf.PerformerId);
+                    uint seed = unchecked((uint)(extra.ServerTick * 2654435761u) ^ (uint)pitch ^ (uint)performerHash);
+                    double chance = BardProgressionRules.DetuneChance(perf.PerformerLevel, inst.RequiredLevel);
+                    pitch = PerformanceScheduler.ApplyDetune(pitch, chance, seed);
                 }
 
-                string? samplePath = ResolveNoteSamplePath(inst, pitch);
+                string? samplePath = ResolveNoteSamplePathCached(inst, pitch);
                 if (samplePath is null) continue;
 
                 float noteVol = Math.Clamp(volume * (note.Velocity / 127f), 0f, 4f);
-                _context.PostSound(samplePath, EffectAnchor.At(pos), out _, noteVol);
+                if (_context.PostSound(samplePath, EffectAnchor.At(pos), out var handle, noteVol) && handle.Queued)
+                {
+                    TrackHandle(perf.PerformerId, handle);
+                }
             }
 
-            _lastElapsedMsByPerformer[perf.PerformerId] = currentMs;
+            _cursors[perf.PerformerId] = prev with { LastElapsedMs = currentMs };
         }
 
-        // Remove stale entries
-        if (_lastElapsedMsByPerformer.Count > activeIds.Count)
+        // Stop handles & clear cursors for performers who finished or stopped
+        foreach (string key in _cursors.Keys.Where(k => !activeIds.Contains(k)).ToList())
         {
-            foreach (string key in _lastElapsedMsByPerformer.Keys.Where(k => !activeIds.Contains(k)).ToList())
-            {
-                _lastElapsedMsByPerformer.Remove(key);
-            }
+            StopHandlesFor(key, fadeSeconds: 0.25f);
+            _cursors.Remove(key);
         }
+    }
+
+    private void TrackHandle(string performerId, SoundHandle handle)
+    {
+        if (!_activeHandles.TryGetValue(performerId, out var list))
+        {
+            list = [];
+            _activeHandles[performerId] = list;
+        }
+        list.RemoveAll(h => h.Stopped);
+        list.Add(handle);
+    }
+
+    private void StopHandlesFor(string performerId, float fadeSeconds)
+    {
+        if (!_activeHandles.Remove(performerId, out var list)) return;
+        foreach (var handle in list) handle.Stop(fadeSeconds);
+    }
+
+    private void StopAllHandles(float fadeSeconds)
+    {
+        foreach (var list in _activeHandles.Values)
+        {
+            foreach (var handle in list) handle.Stop(fadeSeconds);
+        }
+        _activeHandles.Clear();
     }
 
     private SongDefinition? FindSong(string songId)
@@ -157,7 +204,11 @@ public sealed class BardsGalleryAudioDirector
         if (string.IsNullOrWhiteSpace(song.RelativeMidiPath)) return null;
 
         string fullPath = Path.Combine(_context.Folder, song.RelativeMidiPath);
-        if (!File.Exists(fullPath)) return null;
+        if (!File.Exists(fullPath))
+        {
+            _midiCache[song.Id] = [];
+            return [];
+        }
 
         try
         {
@@ -173,17 +224,23 @@ public sealed class BardsGalleryAudioDirector
         }
     }
 
-    private string? ResolveNoteSamplePath(InstrumentDefinition inst, int midiPitch)
+    private string? ResolveNoteSamplePathCached(InstrumentDefinition inst, int midiPitch)
     {
+        string cacheKey = $"{inst.Id}:{midiPitch}";
+        if (_samplePathCache.TryGetValue(cacheKey, out string? cached)) return cached;
+
         string noteName = MidiPitchToNoteName(midiPitch);
         string relative = Path.Combine(inst.SampleFolder, $"{noteName}.wav").Replace('\\', '/');
-        if (File.Exists(Path.Combine(_context.Folder, relative))) return relative;
+        string? resolved = File.Exists(Path.Combine(_context.Folder, relative)) ? relative : null;
 
-        // Fallback to a single default sample per instrument if full chromatic bank is not installed yet
-        string fallback = Path.Combine(inst.SampleFolder, "default.wav").Replace('\\', '/');
-        if (File.Exists(Path.Combine(_context.Folder, fallback))) return fallback;
+        if (resolved is null)
+        {
+            string fallback = Path.Combine(inst.SampleFolder, "default.wav").Replace('\\', '/');
+            if (File.Exists(Path.Combine(_context.Folder, fallback))) resolved = fallback;
+        }
 
-        return null;
+        _samplePathCache[cacheKey] = resolved;
+        return resolved;
     }
 
     private static string MidiPitchToNoteName(int pitch)
@@ -193,15 +250,17 @@ public sealed class BardsGalleryAudioDirector
         return $"{names[pitch % 12]}{octave}";
     }
 
-    private static string SanitizeId(string raw)
+    private static string BuildCollisionProofId(string rawName, string fullRelativePath)
     {
-        Span<char> buffer = stackalloc char[Math.Min(raw.Length, 40)];
+        Span<char> buffer = stackalloc char[Math.Min(rawName.Length, 28)];
         int len = 0;
-        foreach (char ch in raw)
+        foreach (char ch in rawName)
         {
             if (len >= buffer.Length) break;
             buffer[len++] = char.IsAsciiLetterOrDigit(ch) ? char.ToLowerInvariant(ch) : '_';
         }
-        return len == 0 ? "song" : new string(buffer[..len]);
+        string slug = len == 0 ? "song" : new string(buffer[..len]);
+        uint hash = unchecked((uint)BardSimulationEngine.Fnv1a64(fullRelativePath));
+        return $"custom_{slug}_{hash:x8}";
     }
 }

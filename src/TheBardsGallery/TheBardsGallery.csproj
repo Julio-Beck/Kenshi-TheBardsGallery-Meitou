@@ -12,4 +12,12 @@
     <PackageReference Include="Meitou.References" Version="0.59.2" />
     <ProjectReference Include="..\TheBardsGallery.Core\TheBardsGallery.Core.csproj" />
   </ItemGroup>
+
+  <!-- Stage built mod assemblies directly into mod/TheBardsGallery/ matching meitou.json -->
+  <Target Name="StageModAssemblies" AfterTargets="Build">
+    <ItemGroup>
+      <_ModDlls Include="$(OutputPath)TheBardsGallery.Core.dll;$(OutputPath)TheBardsGallery.dll" />
+    </ItemGroup>
+    <Copy SourceFiles="@(_ModDlls)" DestinationFolder="$(MSBuildThisFileDirectory)..\..\mod\TheBardsGallery" SkipUnchangedFiles="true" />
+  </Target>
 </Project>

@@ -1,3 +1,4 @@
+using System.Numerics;
 using System.Text;
 using Meitou.Modding;
 using Meitou.Simulation;
@@ -9,9 +10,13 @@ using TheBardsGallery.Core.Simulation;
 namespace TheBardsGallery;
 
 /// <summary>
-/// Server/simulation system driving BardSimulationEngine, applying XP to the registered
-/// ModSkill, refreshing StatusEffects on listeners within audible radius, syncing active
-/// performances via ActivePerformancesExtra, and persisting progress in mod save data.
+/// Server/simulation system driving BardSimulationEngine with:
+/// - Multiplayer seat/faction authorization on Start/Stop commands
+/// - Persistent LastingId keys (safe across saves/reloads/MP)
+/// - Single source of truth for skill level (reads/writes native ModSkill)
+/// - Single-pass O(N) character index per tick
+/// - Full deterministic IStateHashed covering active performances and progress
+/// - Fixed server-authoritative simulation parameters (immune to client-local settings drift)
 /// </summary>
 public sealed class BardsGallerySystem :
     ITickSystem,
@@ -21,40 +26,69 @@ public sealed class BardsGallerySystem :
     ISnapshotSource,
     IPausedCommandHandler
 {
+    private const float MoveStopDistanceSq = 12f * 12f;
+
     private readonly BardSimulationEngine _engine = new();
-    private readonly BardsGallerySettings _settings;
     private readonly ModSkill _bardSkill;
     private readonly IReadOnlyDictionary<string, StatusEffect> _buffEffects;
-    private readonly IReadOnlyList<SongDefinition> _customSongs;
+    private readonly bool _enableCustomSongs;
+    private readonly bool _stopOnMove;
     private readonly Action<string> _log;
+
+    private readonly Dictionary<string, Vector3> _startPositions = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, (CharacterId Handle, Vector3 Pos, CharacterStats? Stats, int Faction)> _liveByKey = new(StringComparer.Ordinal);
+    private readonly List<(string Key, Vector3 Pos, bool IsPlayer)> _liveList = [];
 
     private ActivePerformancesExtra _cachedExtra = new();
     private bool _snapshotDirty = true;
 
     public BardsGallerySystem(
-        BardsGallerySettings settings,
+        BardsGallerySettings initialSettings,
         ModSkill bardSkill,
         IReadOnlyDictionary<string, StatusEffect> buffEffects,
         IReadOnlyList<SongDefinition> customSongs,
         Action<string> log)
     {
-        _settings = settings;
         _bardSkill = bardSkill;
         _buffEffects = buffEffects;
-        _customSongs = customSongs;
+        _enableCustomSongs = initialSettings.EnableCustomSongs;
+        _stopOnMove = initialSettings.StopOnMove;
         _log = log;
 
-        ApplySettings();
-        foreach (var song in _customSongs) _engine.RegisterCustomSong(song);
+        // Capture simulation parameters once at world creation so client UI edits cannot desync a running MP world.
+        _engine.GlobalXpRate = Math.Clamp(initialSettings.XpRate, 0.1f, 5.0f);
+        _engine.AwardIntervalTicks = Math.Clamp(initialSettings.AwardIntervalTicks, 30, 300);
+        _engine.BuffDurationTicks = _engine.AwardIntervalTicks + 30;
+
+        foreach (var song in customSongs) _engine.RegisterCustomSong(song);
     }
 
     public BardSimulationEngine Engine => _engine;
 
-    public void ApplySettings()
+    /// <summary>
+    /// Validates that the sending multiplayer seat actually controls the target character's faction.
+    /// </summary>
+    public static bool CanSeatControlCharacter(World world, SimCommand command, string performerKey)
     {
-        _engine.GlobalXpRate = Math.Clamp(_settings.XpRate, 0.1f, 5.0f);
-        _engine.AwardIntervalTicks = Math.Clamp(_settings.AwardIntervalTicks, 30, 300);
-        _engine.BuffDurationTicks = _engine.AwardIntervalTicks + 30;
+        if (string.IsNullOrWhiteSpace(performerKey)) return false;
+
+        // Seat 0 is local singleplayer/host command; remote clients carry seat > 0 stamped by the server hub.
+        var seat = world.Players.SeatOf(command);
+        if (seat is null) return command.Seat == 0;
+
+        var seatFaction = seat.Faction;
+        if (seatFaction is null) return false;
+
+        var next = world.Characters.Next;
+        for (int slot = 0; slot < next.Length; slot++)
+        {
+            var cold = world.Characters.Cold(slot);
+            if (cold is null) continue;
+            if (!string.Equals(cold.LastingId.ToString(), performerKey, StringComparison.Ordinal)) continue;
+            return cold.Faction == seatFaction.Index;
+        }
+
+        return false;
     }
 
     public void Ready(World world, bool fromSave)
@@ -66,49 +100,67 @@ public sealed class BardsGallerySystem :
 
     public void Tick(World world, double dt)
     {
-        ApplySettings();
+        if (_engine.ActivePerformances.Count == 0) return;
 
-        // Update positions of active performers and stop missing characters
+        RebuildLiveIndex(world);
+
         var toStop = new List<string>();
-        foreach (var perf in _engine.ActivePerformances.ToList())
+        foreach (var perf in _engine.ActivePerformances)
         {
-            if (!TryFindCharacterPosition(world, perf.PerformerId, out var pos))
+            if (!_liveByKey.TryGetValue(perf.PerformerId, out var entry))
             {
                 toStop.Add(perf.PerformerId);
                 continue;
             }
-            _engine.UpdatePosition(perf.PerformerId, pos.X, pos.Y, pos.Z);
+
+            if (_stopOnMove && _startPositions.TryGetValue(perf.PerformerId, out var startPos) &&
+                Vector3.DistanceSquared(startPos, entry.Pos) > MoveStopDistanceSq)
+            {
+                toStop.Add(perf.PerformerId);
+                continue;
+            }
+
+            _engine.UpdatePosition(perf.PerformerId, entry.Pos.X, entry.Pos.Y, entry.Pos.Z);
         }
 
-        foreach (string id in toStop)
+        foreach (string key in toStop)
         {
-            _engine.StopPerformance(id);
+            _engine.StopPerformance(key);
+            _startPositions.Remove(key);
             _snapshotDirty = true;
         }
 
-        long currentTick = world.Tick;
-        var outcome = _engine.Step(currentTick, (perf, radius) => FindListenersInRadius(world, perf, radius));
+        var outcome = _engine.Step(
+            world.Tick,
+            (perf, radius) => FindListenersInRadius(perf, radius),
+            performerKey =>
+            {
+                if (_liveByKey.TryGetValue(performerKey, out var entry) && entry.Stats is not null)
+                    return (int)MathF.Floor(_bardSkill.Level(entry.Stats));
+                return null;
+            });
 
-        if (outcome.FinishedPerformerIds.Count > 0) _snapshotDirty = true;
+        if (outcome.FinishedPerformerIds.Count > 0)
+        {
+            foreach (string id in outcome.FinishedPerformerIds) _startPositions.Remove(id);
+            _snapshotDirty = true;
+        }
 
-        // Apply XP awards to native ModSkill
         foreach (var award in outcome.XpAwards)
         {
-            if (TryFindCharacterStats(world, award.PerformerId, out var stats))
+            if (_liveByKey.TryGetValue(award.PerformerId, out var entry) && entry.Stats is not null)
             {
-                _bardSkill.Gain(stats, (float)award.Amount);
+                _bardSkill.Gain(entry.Stats, (float)award.Amount);
             }
         }
 
-        // Apply / refresh native StatusEffects for listeners & performer
         foreach (var buff in outcome.Buffs)
         {
             if (!_buffEffects.TryGetValue(buff.EffectId, out var effect)) continue;
-            if (!TryFindCharacterHandle(world, buff.TargetCharacterId, out var charHandle)) continue;
+            if (!_liveByKey.TryGetValue(buff.TargetCharacterId, out var entry)) continue;
 
-            // Convert ticks (15 Hz) into approximate game hours (small derived window)
             float hours = Math.Max(0.05f, buff.DurationTicks / 15f / 60f);
-            effect.Apply(world, charHandle, hours, buff.Tier);
+            effect.Apply(world, entry.Handle, hours, buff.Tier);
         }
 
         if (_engine.ActivePerformances.Count > 0) _snapshotDirty = true;
@@ -119,7 +171,23 @@ public sealed class BardsGallerySystem :
         switch (command)
         {
             case StartPerformanceCommand start:
-                if (!TryFindCharacterPosition(world, start.PerformerId, out var pos)) return false;
+            {
+                if (!CanSeatControlCharacter(world, start, start.PerformerId))
+                {
+                    _log($"[{BardCatalog.ModId}] Unauthorized start ignored for '{start.PerformerId}' (seat={start.Seat}).");
+                    return true;
+                }
+
+                var song = _engine.FindSong(start.SongId);
+                if (song is { IsUserCustom: true } && !_enableCustomSongs)
+                {
+                    _log($"[{BardCatalog.ModId}] Custom songs are disabled on this server.");
+                    return true;
+                }
+
+                if (!TryFindLiveCharacter(world, start.PerformerId, out var pos, out var stats)) return false;
+                int skillLevel = stats is not null ? (int)MathF.Floor(_bardSkill.Level(stats)) : 1;
+
                 if (_engine.TryStartPerformance(
                         start.PerformerId,
                         start.InstrumentId,
@@ -127,24 +195,36 @@ public sealed class BardsGallerySystem :
                         world.Tick,
                         start.IsLooping,
                         pos.X, pos.Y, pos.Z,
-                        out string error))
+                        out string error,
+                        performerLevelOverride: skillLevel))
                 {
+                    _startPositions[start.PerformerId] = pos;
                     _snapshotDirty = true;
-                    _log($"[{BardCatalog.ModId}] '{start.PerformerId}' started '{start.SongId}' on '{start.InstrumentId}' (loop={start.IsLooping})");
+                    _log($"[{BardCatalog.ModId}] '{start.PerformerId}' (Lv {skillLevel}) started '{start.SongId}' on '{start.InstrumentId}' (loop={start.IsLooping})");
                 }
                 else
                 {
                     _log($"[{BardCatalog.ModId}] Rejected start for '{start.PerformerId}': {error}");
                 }
                 return true;
+            }
 
             case StopPerformanceCommand stop:
+            {
+                if (!CanSeatControlCharacter(world, stop, stop.PerformerId))
+                {
+                    _log($"[{BardCatalog.ModId}] Unauthorized stop ignored for '{stop.PerformerId}' (seat={stop.Seat}).");
+                    return true;
+                }
+
                 if (_engine.StopPerformance(stop.PerformerId))
                 {
+                    _startPositions.Remove(stop.PerformerId);
                     _snapshotDirty = true;
                     _log($"[{BardCatalog.ModId}] '{stop.PerformerId}' stopped playing.");
                 }
                 return true;
+            }
 
             default:
                 return false;
@@ -171,10 +251,26 @@ public sealed class BardsGallerySystem :
         hasher.Add((ulong)_engine.ActivePerformances.Count);
         foreach (var perf in _engine.ActivePerformances.OrderBy(p => p.PerformerId, StringComparer.Ordinal))
         {
-            hasher.Add(HashString(perf.PerformerId));
-            hasher.Add(HashString(perf.InstrumentId));
-            hasher.Add(HashString(perf.SongId));
+            hasher.Add(BardSimulationEngine.Fnv1a64(perf.PerformerId));
+            hasher.Add(BardSimulationEngine.Fnv1a64(perf.InstrumentId));
+            hasher.Add(BardSimulationEngine.Fnv1a64(perf.SongId));
             hasher.Add((ulong)perf.StartTick);
+            hasher.Add(perf.IsLooping ? 1UL : 0UL);
+            hasher.Add((ulong)perf.PerformerLevel);
+            hasher.Add((ulong)perf.LastAwardTick);
+            hasher.Add((ulong)BitConverter.SingleToInt32Bits(perf.PosX));
+            hasher.Add((ulong)BitConverter.SingleToInt32Bits(perf.PosY));
+            hasher.Add((ulong)BitConverter.SingleToInt32Bits(perf.PosZ));
+        }
+
+        hasher.Add((ulong)_engine.AllProgress.Count);
+        foreach (var p in _engine.AllProgress.OrderBy(x => x.CharacterId, StringComparer.Ordinal))
+        {
+            hasher.Add(BardSimulationEngine.Fnv1a64(p.CharacterId));
+            hasher.Add((ulong)p.Level);
+            hasher.Add((ulong)BitConverter.DoubleToInt64Bits(p.TotalXp));
+            hasher.Add((ulong)p.TotalPerformancesCompleted);
+            hasher.Add((ulong)p.PeakAudience);
         }
     }
 
@@ -191,80 +287,10 @@ public sealed class BardsGallerySystem :
         _engine.LoadProgressJson(json);
     }
 
-    // --- World lookup helpers ---
-    private static ulong HashString(string value)
+    private void RebuildLiveIndex(World world)
     {
-        ulong hash = 14695981039346656037UL;
-        foreach (char ch in value)
-        {
-            hash ^= ch;
-            hash *= 1099511628211UL;
-        }
-        return hash;
-    }
-
-    private static bool TryFindCharacterHandle(World world, string characterId, out CharacterId handle)
-    {
-        handle = default;
-        if (string.IsNullOrWhiteSpace(characterId)) return false;
-
-        var next = world.Characters.Next;
-        for (int slot = 0; slot < next.Length; slot++)
-        {
-            if (world.Characters.Cold(slot) is null) continue;
-            var id = world.Characters.IdOf(slot);
-            if (string.Equals(id.ToString(), characterId, StringComparison.Ordinal))
-            {
-                handle = id;
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private static bool TryFindCharacterPosition(World world, string characterId, out System.Numerics.Vector3 pos)
-    {
-        pos = default;
-        if (string.IsNullOrWhiteSpace(characterId)) return false;
-
-        var next = world.Characters.Next;
-        for (int slot = 0; slot < next.Length; slot++)
-        {
-            if (world.Characters.Cold(slot) is null) continue;
-            var id = world.Characters.IdOf(slot);
-            if (string.Equals(id.ToString(), characterId, StringComparison.Ordinal))
-            {
-                pos = next[slot].Position;
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private static bool TryFindCharacterStats(World world, string characterId, out CharacterStats stats)
-    {
-        stats = null!;
-        if (string.IsNullOrWhiteSpace(characterId)) return false;
-
-        var next = world.Characters.Next;
-        for (int slot = 0; slot < next.Length; slot++)
-        {
-            if (world.Characters.Cold(slot) is not { Stats: { } s }) continue;
-            var id = world.Characters.IdOf(slot);
-            if (string.Equals(id.ToString(), characterId, StringComparison.Ordinal))
-            {
-                stats = s;
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private static IReadOnlyList<AudienceMember> FindListenersInRadius(World world, PerformanceState perf, float radius)
-    {
-        var result = new List<AudienceMember>();
-        float radiusSq = radius * radius;
-        var origin = new System.Numerics.Vector3(perf.PosX, perf.PosY, perf.PosZ);
+        _liveByKey.Clear();
+        _liveList.Clear();
 
         var next = world.Characters.Next;
         for (int slot = 0; slot < next.Length; slot++)
@@ -272,16 +298,50 @@ public sealed class BardsGallerySystem :
             var cold = world.Characters.Cold(slot);
             if (cold is null) continue;
 
-            var id = world.Characters.IdOf(slot);
-            string idStr = id.ToString();
-            if (string.Equals(idStr, perf.PerformerId, StringComparison.Ordinal)) continue;
-
-            if (System.Numerics.Vector3.DistanceSquared(origin, next[slot].Position) > radiusSq) continue;
-
+            string key = cold.LastingId.ToString();
+            var pos = next[slot].Position;
             bool isPlayer = world.Players.Of(cold.Faction) is not null;
-            result.Add(new AudienceMember(idStr, isPlayer));
+
+            _liveByKey[key] = (world.Characters.IdOf(slot), pos, cold.Stats, cold.Faction);
+            _liveList.Add((key, pos, isPlayer));
+        }
+    }
+
+    private IReadOnlyList<AudienceMember> FindListenersInRadius(PerformanceState perf, float radius)
+    {
+        var result = new List<AudienceMember>();
+        float radiusSq = radius * radius;
+        var origin = new Vector3(perf.PosX, perf.PosY, perf.PosZ);
+
+        for (int i = 0; i < _liveList.Count; i++)
+        {
+            var entry = _liveList[i];
+            if (string.Equals(entry.Key, perf.PerformerId, StringComparison.Ordinal)) continue;
+            if (Vector3.DistanceSquared(origin, entry.Pos) > radiusSq) continue;
+            result.Add(new AudienceMember(entry.Key, entry.IsPlayer));
         }
 
         return result;
+    }
+
+    private static bool TryFindLiveCharacter(World world, string lastingKey, out Vector3 pos, out CharacterStats? stats)
+    {
+        pos = default;
+        stats = null;
+        if (string.IsNullOrWhiteSpace(lastingKey)) return false;
+
+        var next = world.Characters.Next;
+        for (int slot = 0; slot < next.Length; slot++)
+        {
+            var cold = world.Characters.Cold(slot);
+            if (cold is null) continue;
+            if (!string.Equals(cold.LastingId.ToString(), lastingKey, StringComparison.Ordinal)) continue;
+
+            pos = next[slot].Position;
+            stats = cold.Stats;
+            return true;
+        }
+
+        return false;
     }
 }

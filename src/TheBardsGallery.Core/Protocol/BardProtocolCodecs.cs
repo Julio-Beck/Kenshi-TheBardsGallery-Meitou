@@ -16,7 +16,7 @@ public sealed record StopPerformancePayload(string PerformerId);
 /// </summary>
 public static class BardProtocolCodecs
 {
-    public const int SchemaVersion = 1;
+    public const int SchemaVersion = 2;
     public const int MaxPerformancesPerSnapshot = 64;
 
     public static void WriteStart(BinaryWriter w, StartPerformancePayload payload)
@@ -69,6 +69,7 @@ public static class BardProtocolCodecs
             w.Write(p.PosX);
             w.Write(p.PosY);
             w.Write(p.PosZ);
+            w.Write(p.PerformerLevel);
         }
     }
 
@@ -93,6 +94,7 @@ public static class BardProtocolCodecs
                 PosX: r.ReadSingle(),
                 PosY: r.ReadSingle(),
                 PosZ: r.ReadSingle(),
+                PerformerLevel: Math.Max(1, r.ReadInt32()),
                 LastPlayerListeners: 0,
                 LastNpcListeners: 0,
                 LastAwardTick: 0));

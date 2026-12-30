@@ -72,7 +72,7 @@ public static class BardProgressionRules
     };
 
     /// <summary>
-    /// Probability [0..0.30] that a note slips by +/- 1 semitone at low skill levels.
+    /// Probability [0..0.35] that a note slips by +/- 1 semitone at low skill levels.
     /// Drops linearly to 0% by level 50.
     /// </summary>
     public static double DetuneChance(int level, int requiredLevel)
